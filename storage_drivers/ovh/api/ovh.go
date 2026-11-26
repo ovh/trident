@@ -68,6 +68,10 @@ func NewDriver(config *ClientConfig) (OVHClient, error) {
 		return nil, errors.New("both API client location and location must be specified in configuration")
 	}
 
+	if config.APITimeout <= 0 {
+		config.APITimeout = DefaultTimeout
+	}
+
 	httpClient, err := ovh.NewOAuth2Client(config.ClientLocation, config.ClientID, config.ClientSecret)
 	if err != nil {
 		return nil, err
