@@ -44,6 +44,7 @@ func getOVHClient() *Client {
 		ClientSecret:   "secret",
 		ClientLocation: ovh.OvhEU,
 		Location:       "eu-west-rbx",
+		APITimeout:     DefaultTimeout,
 	}
 
 	httpClient, _ := ovh.NewOAuth2Client(config.ClientLocation, config.ClientID, config.ClientSecret)
