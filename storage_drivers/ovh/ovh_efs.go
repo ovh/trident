@@ -468,6 +468,14 @@ func (d *NASStorageDriver) initializeOVHConfig(
 		}
 	}
 
+	// ClientID is also used to build the default backend name, which needs at least 5 characters.
+	if len(config.ClientID) < 5 {
+		return nil, fmt.Errorf("clientID must be at least 5 characters")
+	}
+	if config.ClientSecret == "" {
+		return nil, fmt.Errorf("clientSecret must be specified")
+	}
+
 	return config, nil
 }
 

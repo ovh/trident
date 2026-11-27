@@ -410,6 +410,52 @@ func TestInitialize_InvalidConfigJSON(t *testing.T) {
 	assert.False(t, driver.Initialized(), "initialized")
 }
 
+func TestInitialize_InvalidCredentials(t *testing.T) {
+	tests := []struct {
+		name       string
+		configJSON string
+		secrets    map[string]string
+	}{
+		{
+			name:       "MissingClientID",
+			configJSON: `{"version": 1, "storageDriverName": "ovh-efs", "location": "ovh-eu", "clientSecret": "1234"}`,
+		},
+		{
+			name:       "ShortClientID",
+			configJSON: `{"version": 1, "storageDriverName": "ovh-efs", "location": "ovh-eu", "clientID": "abc", "clientSecret": "1234"}`,
+		},
+		{
+			name:       "MissingClientSecret",
+			configJSON: `{"version": 1, "storageDriverName": "ovh-efs", "location": "ovh-eu", "clientID": "EU.1234"}`,
+		},
+		{
+			name:       "WithClientSecret_EmptyClientID",
+			configJSON: `{"version": 1, "storageDriverName": "ovh-efs", "location": "ovh-eu"}`,
+			secrets:    map[string]string{"clientid": "", "clientsecret": api.ClientSecret},
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			_, driver := newMockEFSDriver(t)
+
+			// No backend name, so the default name is derived from clientID.
+			commonConfig := &drivers.CommonStorageDriverConfig{
+				Version:           1,
+				StorageDriverName: "ovh-netapp-files",
+				DriverContext:     tridentconfig.ContextCSI,
+				DebugTraceFlags:   debugTraceFlags,
+			}
+
+			result := driver.Initialize(ctx, tridentconfig.ContextCSI, test.configJSON, commonConfig,
+				test.secrets, api.BackendUUID)
+
+			assert.Error(t, result, "initialize did not fail")
+			assert.False(t, driver.Initialized(), "initialized")
+		})
+	}
+}
+
 func TestInitialize_InvalidConfigValue(t *testing.T) {
 	_, driver := newMockEFSDriver(t)
 
@@ -426,6 +472,8 @@ func TestInitialize_InvalidConfigValue(t *testing.T) {
 "version": 1,
 "storageDriverName": "ovh-efs",
 "location": "ovh-eu",
+"clientID": "EU.1234",
+"clientSecret": "1234",
 "debugTraceFlags": {"method": true, "api": true, "discovery": true},
 "volumeCreateTimeout": "yes"
 }
@@ -454,6 +502,8 @@ func TestInitialize_InvalidAPITimeout(t *testing.T) {
 "version": 1,
 "storageDriverName": "ovh-efs",
 "location": "ovh-eu",
+"clientID": "EU.1234",
+"clientSecret": "1234",
 "debugTraceFlags": {"method": true, "api": true, "discovery": true},
 "apiTimeout": "40s"
 }
@@ -483,6 +533,8 @@ func TestInitialize_InvalidMaxCacheAge(t *testing.T) {
 "version": 1,
 "storageDriverName": "ovh-efs",
 "location": "ovh-eu",
+"clientID": "EU.1234",
+"clientSecret": "1234",
 "debugTraceFlags": {"method": true, "api": true, "discovery": true},
 "maxCacheAge": "400s"
 }
