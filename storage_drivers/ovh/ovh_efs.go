@@ -682,6 +682,11 @@ func (d *NASStorageDriver) Create(ctx context.Context, volConfig *storage.Volume
 		sizeBytes = MinimumEFSVolumeSizeBytes
 	}
 
+	// Ensure sizeBytes is a multiple of 1 GiB
+	if remainder := sizeBytes % capacity.OneGiB; remainder != 0 {
+		sizeBytes = ((sizeBytes / capacity.OneGiB) + 1) * capacity.OneGiB
+	}
+
 	if _, _, err := drivers.CheckVolumeSizeLimits(ctx, sizeBytes, d.Config.CommonStorageDriverConfig); err != nil {
 		return err
 	}
@@ -1700,6 +1705,11 @@ func (d *NASStorageDriver) Resize(ctx context.Context, volConfig *storage.Volume
 	if sizeBytes > math.MaxInt64 {
 		Logc(ctx).WithFields(fields).Error("Invalid volume size")
 		return errors.New("invalid volume size")
+	}
+
+	// Ensure sizeBytes is a multiple of 1 GiB
+	if remainder := sizeBytes % capacity.OneGiB; remainder != 0 {
+		sizeBytes = ((sizeBytes / capacity.OneGiB) + 1) * capacity.OneGiB
 	}
 
 	// Update resource cache as needed

@@ -18,6 +18,7 @@ import (
 	tridentconfig "github.com/netapp/trident/config"
 	. "github.com/netapp/trident/logging"
 	mockapi "github.com/netapp/trident/mocks/mock_storage_drivers/mock_ovh"
+	"github.com/netapp/trident/pkg/capacity"
 	"github.com/netapp/trident/pkg/convert"
 	"github.com/netapp/trident/storage"
 	storagefake "github.com/netapp/trident/storage/fake"
@@ -1783,6 +1784,40 @@ func TestCreate_NFSVolume_BelowEFSMinimumSize(t *testing.T) {
 	assert.NoError(t, result, "create failed")
 	assert.Equal(t, MinimumEFSVolumeSizeBytes, uint64(createRequest.SizeInGigabytes*1024*1024*1024), "request size mismatch")
 	assert.Equal(t, volConfig.Size, strconv.FormatUint(MinimumEFSVolumeSizeBytes, 10), "config size mismatch")
+	assert.Equal(t, volume.ID, volConfig.InternalID, "internal ID not set on volConfig")
+}
+
+func TestCreate_NFSVolume_SizeNotGibMultiple(t *testing.T) {
+	mockAPI, driver := newMockEFSDriver(t)
+	driver.Config.BackendName = "efs"
+	driver.Config.ServiceLevel = api.PerformanceLevelPremium
+	driver.Config.NASType = "nfs"
+
+	driver.populateConfigurationDefaults(ctx, &driver.Config)
+	driver.initializeStoragePools(ctx)
+	driver.initializeTelemetry(ctx, BackendUUID)
+
+	storagePool := driver.pools["efs_pool"]
+
+	volConfig, capacityPool, _, createRequest, volume := getStructsForCreateNFSVolume(ctx, driver, storagePool)
+	volConfig.Size = strconv.FormatUint(100*capacity.OneGiB+capacity.OneGiB/2, 10) // 100.5 GiB
+	createRequest.SizeInGigabytes = 101
+
+	mockAPI.EXPECT().RefreshOVHResources(ctx).Return(nil).Times(1)
+	mockAPI.EXPECT().VolumeExists(ctx, volConfig).Return(false, nil, nil).Times(1)
+	mockAPI.EXPECT().CapacityPoolsForStoragePool(ctx, storagePool,
+		api.PerformanceLevelPremium).Return([]*api.CapacityPool{capacityPool}).Times(1)
+	mockAPI.EXPECT().CreateVolume(ctx, createRequest).Return(volume, nil).Times(1)
+	mockAPI.EXPECT().WaitForVolumeStatus(ctx, volume, api.VolumeStatusAvailable,
+		[]string{api.VolumeStatusError}, driver.volumeCreateTimeout).Return(api.VolumeStatusAvailable, nil).Times(1)
+	// Default driver ACL is 0.0.0.0/0
+	mockAPI.EXPECT().CreateExportRule(ctx, volume, &api.ExportRuleCreateRequest{AccessLevel: api.AccessReadWrite, AccessTo: "0.0.0.0/0"}).Return(nil, nil).Times(1)
+	mockAPI.EXPECT().WaitForExportRuleStatus(ctx, volume, nil, api.ExportRuleStatusActive, []string{api.ExportRuleStatusError}, driver.volumeCreateTimeout).Return(api.ExportRuleStatusActive, nil).Times(1)
+
+	result := driver.Create(ctx, volConfig, storagePool, nil)
+
+	assert.NoError(t, result, "create failed")
+	assert.Equal(t, strconv.FormatUint(101*capacity.OneGiB, 10), volConfig.Size, "config size mismatch")
 	assert.Equal(t, volume.ID, volConfig.InternalID, "internal ID not set on volConfig")
 }
 
@@ -4694,6 +4729,43 @@ func TestResize_NoSizeChange(t *testing.T) {
 
 	volConfig, volume := getStructsForResizeVolume(ctx, driver)
 	newSize := uint64(VolumeSizeI64)
+
+	mockAPI.EXPECT().RefreshOVHResources(ctx).Return(nil).Times(1)
+	mockAPI.EXPECT().Volume(ctx, volConfig).Return(volume, nil).Times(1)
+
+	result := driver.Resize(ctx, volConfig, newSize)
+
+	assert.Nil(t, result, "not nil")
+	assert.Equal(t, VolumeSizeStr, volConfig.Size, "size mismatch")
+}
+
+func TestResize_SizeNotGibMultiple(t *testing.T) {
+	mockAPI, driver := newMockEFSDriver(t)
+	driver.initializeTelemetry(ctx, BackendUUID)
+
+	volConfig, volume := getStructsForResizeVolume(ctx, driver)
+	newSize := uint64(VolumeSizeI64*2) + capacity.OneGiB/2
+	expectedSize := uint64(VolumeSizeI64*2) + capacity.OneGiB
+
+	mockAPI.EXPECT().RefreshOVHResources(ctx).Return(nil).Times(1)
+	mockAPI.EXPECT().Volume(ctx, volConfig).Return(volume, nil).Times(1)
+	mockAPI.EXPECT().ResizeVolume(ctx, volume, int64(expectedSize/capacity.OneGiB)).Return(nil).Times(1)
+	mockAPI.EXPECT().WaitForVolumeStatus(ctx, volume, api.VolumeStatusAvailable,
+		[]string{api.VolumeStatusExtendingError, api.VolumeStatusError}, driver.defaultTimeout()).
+		Return(api.VolumeStatusAvailable, nil).Times(1)
+
+	result := driver.Resize(ctx, volConfig, newSize)
+
+	assert.Nil(t, result, "not nil")
+	assert.Equal(t, strconv.FormatUint(expectedSize, 10), volConfig.Size, "size mismatch")
+}
+
+func TestResize_SizeRoundsToCurrentSize(t *testing.T) {
+	mockAPI, driver := newMockEFSDriver(t)
+	driver.initializeTelemetry(ctx, BackendUUID)
+
+	volConfig, volume := getStructsForResizeVolume(ctx, driver)
+	newSize := uint64(VolumeSizeI64) - capacity.OneGiB/2
 
 	mockAPI.EXPECT().RefreshOVHResources(ctx).Return(nil).Times(1)
 	mockAPI.EXPECT().Volume(ctx, volConfig).Return(volume, nil).Times(1)
