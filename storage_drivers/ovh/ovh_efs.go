@@ -627,7 +627,7 @@ func (d *NASStorageDriver) Create(ctx context.Context, volConfig *storage.Volume
 		return fmt.Errorf("pool %s does not exist", storagePool.Name())
 	}
 
-	// If both the volume and export rules already exists, bail out
+	// If the volume already exists, repair its export rules and bail out
 	volumeExists, extantVolume, err := d.API.VolumeExists(ctx, volConfig)
 	if err != nil {
 		return fmt.Errorf("error checking for existing volume: %v", err)
@@ -638,33 +638,23 @@ func (d *NASStorageDriver) Create(ctx context.Context, volConfig *storage.Volume
 			return errors.VolumeCreatingError(
 				fmt.Sprintf("volume status is still %s, not %s", api.VolumeStatusCreating, api.VolumeStatusAvailable))
 		}
+		if extantVolume.Status != api.VolumeStatusAvailable {
+			return fmt.Errorf("volume %s already exists in state %s", name, extantVolume.Status)
+		}
 
 		Logc(ctx).WithFields(LogFields{
 			"name":  name,
 			"state": extantVolume.Status,
 		}).Warning("Volume already exists.")
 
-		exportRulesExists, exportRules, err := d.API.ExportRulesExists(ctx, extantVolume, pool.InternalAttributes()[ExportRule])
-		if err != nil {
-			return fmt.Errorf("error checking for existing export rule(s): %v", err)
+		// A previous attempt may have failed after the volume was created, so make sure
+		// all export rules are present and healthy.
+		if err = d.ensureExportRules(ctx, extantVolume, pool.InternalAttributes()[ExportRule]); err != nil {
+			return err
 		}
-		if exportRulesExists {
-			for _, rule := range exportRules {
-				if rule.Status == api.ExportRuleStatusApplying || rule.Status == api.ExportRuleStatusQueuedToApply {
-					// This is a retry and the volume export rule(s) still aren't ready, so no need to wait further.
-					return errors.VolumeCreatingError(
-						fmt.Sprintf("volume export rule(s) state is not %s", api.ExportRuleStatusActive))
-				}
-			}
 
-			Logc(ctx).WithFields(LogFields{
-				"name":  name,
-				"rules": exportRules,
-			}).Warning("Volume export rules already exist.")
-
-			// No specific error is returned, so return a generic volume exists error
-			return drivers.NewVolumeExistsError(name)
-		}
+		// No specific error is returned, so return a generic volume exists error
+		return drivers.NewVolumeExistsError(name)
 	}
 
 	// Determine volume size in bytes
@@ -847,6 +837,27 @@ func (d *NASStorageDriver) CreateClone(
 		return fmt.Errorf("could not find source volume; %v", err)
 	}
 
+	// Get the source volume export rules to copy to the clone, skipping the ones that failed or are being removed
+	sourceACLs, err := d.API.ExportRulesForVolume(ctx, sourceVolume)
+	if err != nil {
+		return fmt.Errorf("could not get source volume export rules: %v", err)
+	}
+	usableACLs := make([]*api.ExportRule, 0, len(sourceACLs))
+	for _, ACL := range sourceACLs {
+		switch ACL.Status {
+		case api.ExportRuleStatusError, api.ExportRuleStatusDenying, api.ExportRuleStatusDenied:
+			Logc(ctx).WithFields(LogFields{
+				"sourceVolume": sourceVolume.ID,
+				"exportRule":   ACL.ID,
+				"accessTo":     ACL.AccessTo,
+				"status":       ACL.Status,
+			}).Warning("Source volume export rule is not usable, not copying it to the clone.")
+			continue
+		}
+		usableACLs = append(usableACLs, ACL)
+	}
+	exportRule := joinExportRules(usableACLs)
+
 	// If the volume already exists, bail out
 	volumeExists, extantVolume, err := d.API.VolumeExistsByMountPointName(ctx, name)
 	if err != nil {
@@ -861,6 +872,12 @@ func (d *NASStorageDriver) CreateClone(
 
 		// Volume is maybe in terminal state. If there's a error, get it.
 		if err = d.waitForVolumeCreate(ctx, extantVolume); err != nil {
+			return err
+		}
+
+		// A previous attempt may have failed after the clone was created, so make sure
+		// the export rules copied from the source volume are present and healthy.
+		if err = d.ensureExportRules(ctx, extantVolume, exportRule); err != nil {
 			return err
 		}
 
@@ -942,18 +959,6 @@ func (d *NASStorageDriver) CreateClone(
 		SnapshotID:      sourceSnapshotID,
 	}
 
-	ACLs, err := d.API.ExportRulesForVolume(ctx, sourceVolume)
-	if err != nil {
-		return fmt.Errorf("could not get source volume export rules: %v", err)
-	}
-	var exportRule string
-	if len(ACLs) >= 1 {
-		exportRule = ACLs[0].AccessTo
-		for i := 1; i < len(ACLs); i++ {
-			exportRule += fmt.Sprintf(",%s", ACLs[i].AccessTo)
-		}
-	}
-
 	Logc(ctx).WithFields(LogFields{
 		"creationToken":  name,
 		"sourceVolume":   sourceVolume.ID,
@@ -970,6 +975,13 @@ func (d *NASStorageDriver) CreateClone(
 
 	// Always save the ID so we can retrieve the volume efficiently later
 	cloneVolConfig.InternalID = clone.ID
+
+	// The source volume has no usable export rule, so there is nothing to copy to the clone
+	if exportRule == "" {
+		Logc(ctx).WithField("sourceVolume", sourceVolume.ID).Warning(
+			"Source volume has no usable export rule, the clone is created without export rules.")
+		return d.waitForVolumeCreate(ctx, clone)
+	}
 
 	// Wait for creation to complete so that the mount targets are available
 	return d.continueCreateVolume(ctx, clone, exportRule, cloneVolConfig)
@@ -2057,15 +2069,20 @@ func (d *NASStorageDriver) continueCreateVolume(ctx context.Context, volume *api
 		return err
 	}
 
-	// Create export rules
+	return d.createExportRules(ctx, volume, strings.Split(exportRule, ","))
+}
+
+// createExportRules creates a read-write export rule for each entry (IP or CIDR) and waits for all of them to
+// become active.
+func (d *NASStorageDriver) createExportRules(ctx context.Context, volume *api.Volume, rules []string) error {
 	g := new(errgroup.Group)
 
-	for _, rule := range strings.Split(exportRule, ",") {
+	for _, rule := range rules {
 		request := &api.ExportRuleCreateRequest{
 			AccessLevel: api.AccessReadWrite,
 			AccessTo:    rule,
 		}
-		Logd(ctx, d.Name(), d.Config.DebugTraceFlags["method"]).WithFields(fields).
+		Logd(ctx, d.Name(), d.Config.DebugTraceFlags["method"]).WithField("volume", volume.ID).
 			WithField("exportRuleRequest", fmt.Sprintf("%+v", request)).Trace("Prepared request for export rule.")
 		g.Go(func() error {
 			exportRule, err := d.API.CreateExportRule(ctx, volume, request)
@@ -2078,11 +2095,105 @@ func (d *NASStorageDriver) continueCreateVolume(ctx context.Context, volume *api
 	}
 
 	// Wait for all export rules creations to complete
-	if err := g.Wait(); err != nil {
-		return err
+	return g.Wait()
+}
+
+// ensureExportRules makes sure every entry (IP or CIDR) of exportRule has an active read-write export rule on an
+// existing volume. Missing rules are created, rules in error state are deleted and re-created. If some rules are
+// still being applied or removed, a VolumeCreatingError is returned so that the operation is retried later.
+func (d *NASStorageDriver) ensureExportRules(ctx context.Context, volume *api.Volume, exportRule string) error {
+	logFields := LogFields{"volume": volume.ID, "exportRule": exportRule}
+
+	volumeExportRules, err := d.API.ExportRulesForVolume(ctx, volume)
+	if err != nil {
+		return fmt.Errorf("error checking for existing export rule(s): %v", err)
+	}
+
+	existingRules := make(map[string]*api.ExportRule, len(volumeExportRules))
+	for _, rule := range volumeExportRules {
+		existingRules[normalizeExportRules(rule.AccessTo)] = rule
+	}
+
+	var toCreate []string
+	pending := false
+
+	for _, rule := range strings.Split(exportRule, ",") {
+		if rule == "" {
+			continue
+		}
+
+		existing, ok := existingRules[normalizeExportRules(rule)]
+		if !ok {
+			Logc(ctx).WithFields(logFields).WithField("accessTo", rule).Warning("Export rule is missing, recreating it.")
+			toCreate = append(toCreate, rule)
+			continue
+		}
+
+		ruleFields := LogFields{"volume": volume.ID, "exportRule": existing.ID, "accessTo": existing.AccessTo}
+
+		switch existing.Status {
+		case api.ExportRuleStatusActive:
+			if existing.AccessLevel != api.AccessReadWrite {
+				return fmt.Errorf("export rule %s for %s on volume %s has access level %s, not %s; it must be "+
+					"removed manually", existing.ID, existing.AccessTo, volume.ID, existing.AccessLevel,
+					api.AccessReadWrite)
+			}
+
+		case api.ExportRuleStatusApplying, api.ExportRuleStatusQueuedToApply, api.ExportRuleStatusDenying:
+			// Still being applied, or being removed and will be recreated on a later retry
+			Logc(ctx).WithFields(ruleFields).Debugf("Export rule is in %s state.", existing.Status)
+			pending = true
+
+		case api.ExportRuleStatusError:
+			Logc(ctx).WithFields(ruleFields).Warning("Export rule is in error state, recreating it.")
+			if err = d.API.DeleteExportRule(ctx, volume, existing); err != nil {
+				return fmt.Errorf("could not delete export rule %s in error state: %v", existing.ID, err)
+			}
+			if _, err = d.API.WaitForExportRuleStatus(
+				ctx, volume, existing, api.ExportRuleStatusDenied, nil, d.volumeCreateTimeout); err != nil {
+				return fmt.Errorf("export rule %s in error state was not deleted: %v", existing.ID, err)
+			}
+			toCreate = append(toCreate, rule)
+
+		default:
+			Logc(ctx).WithFields(ruleFields).Debugf("Export rule is in unexpected %s state.", existing.Status)
+			pending = true
+		}
+	}
+
+	if len(toCreate) > 0 {
+		if err = d.createExportRules(ctx, volume, toCreate); err != nil {
+			return err
+		}
+	}
+
+	if pending {
+		// This is a retry and the volume export rule(s) still aren't ready, so no need to wait further.
+		return errors.VolumeCreatingError(
+			fmt.Sprintf("volume export rule(s) state is not %s", api.ExportRuleStatusActive))
 	}
 
 	return nil
+}
+
+// normalizeExportRules returns the canonical form of an IP or CIDR so that rules can be compared.
+func normalizeExportRules(rule string) string {
+	if ip := net.ParseIP(rule); ip != nil {
+		return ip.String()
+	}
+	if _, ipNet, err := net.ParseCIDR(rule); err == nil {
+		return ipNet.String()
+	}
+	return rule
+}
+
+// joinExportRules returns the comma-separated list of IPs/CIDRs covered by the given export rules.
+func joinExportRules(exportRules []*api.ExportRule) string {
+	accessTo := make([]string, 0, len(exportRules))
+	for _, rule := range exportRules {
+		accessTo = append(accessTo, rule.AccessTo)
+	}
+	return strings.Join(accessTo, ",")
 }
 
 func (d *NASStorageDriver) waitForExportRuleCreate(ctx context.Context, volume *api.Volume, exportRule *api.ExportRule) error {
