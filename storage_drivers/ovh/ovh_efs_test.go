@@ -1354,13 +1354,205 @@ func TestCreate_VolumeExists(t *testing.T) {
 
 	mockAPI.EXPECT().RefreshOVHResources(ctx).Return(nil).Times(1)
 	mockAPI.EXPECT().VolumeExists(ctx, volConfig).Return(true, volume, nil).Times(1)
-	mockAPI.EXPECT().ExportRulesExists(ctx, volume, "0.0.0.0/0").Return(true, []*api.ExportRule{exportRule}, nil).Times(1)
+	mockAPI.EXPECT().ExportRulesForVolume(ctx, volume).Return([]*api.ExportRule{exportRule}, nil).Times(1)
+	mockAPI.EXPECT().CreateVolume(gomock.Any(), gomock.Any()).Times(0)
+	mockAPI.EXPECT().CreateExportRule(gomock.Any(), gomock.Any(), gomock.Any()).Times(0)
 
 	result := driver.Create(ctx, volConfig, storagePool, nil)
 
 	assert.Error(t, result, "create did not fail")
 	assert.IsType(t, drivers.NewVolumeExistsError(""), result, "notVolumeExistsError")
 	assert.Equal(t, "", volConfig.InternalID, "internal ID set on volConfig")
+}
+
+func newMockEFSDriverForVolumeExists(t *testing.T) (*mockapi.MockOVHClient, *NASStorageDriver, storage.Pool) {
+	mockAPI, driver := newMockEFSDriver(t)
+	driver.Config.BackendName = "efs"
+	driver.Config.ServiceLevel = api.PerformanceLevelPremium
+
+	driver.populateConfigurationDefaults(ctx, &driver.Config)
+	driver.initializeStoragePools(ctx)
+	driver.initializeTelemetry(ctx, BackendUUID)
+
+	// A retry of an existing volume must never try to create the volume again
+	mockAPI.EXPECT().CreateVolume(gomock.Any(), gomock.Any()).Times(0)
+
+	return mockAPI, driver, driver.pools["efs_pool"]
+}
+
+func TestCreate_VolumeExists_ExportRulesMissing(t *testing.T) {
+	mockAPI, driver, storagePool := newMockEFSDriverForVolumeExists(t)
+
+	volConfig, _, exportRule, _, volume := getStructsForCreateNFSVolume(ctx, driver, storagePool)
+	exportRule.ID = "rule1"
+	exportRule.Status = api.ExportRuleStatusActive
+
+	mockAPI.EXPECT().RefreshOVHResources(ctx).Return(nil).Times(1)
+	mockAPI.EXPECT().VolumeExists(ctx, volConfig).Return(true, volume, nil).Times(1)
+	mockAPI.EXPECT().ExportRulesForVolume(ctx, volume).Return([]*api.ExportRule{}, nil).Times(1)
+	mockAPI.EXPECT().CreateExportRule(ctx, volume, &api.ExportRuleCreateRequest{AccessLevel: api.AccessReadWrite, AccessTo: "0.0.0.0/0"}).Return(exportRule, nil).Times(1)
+	mockAPI.EXPECT().WaitForExportRuleStatus(ctx, volume, exportRule, api.ExportRuleStatusActive, []string{api.ExportRuleStatusError}, driver.volumeCreateTimeout).Return(api.ExportRuleStatusActive, nil).Times(1)
+
+	result := driver.Create(ctx, volConfig, storagePool, nil)
+
+	assert.IsType(t, drivers.NewVolumeExistsError(""), result, "not VolumeExistsError")
+}
+
+func TestCreate_VolumeExists_ExportRulesPartiallyMissing(t *testing.T) {
+	mockAPI, driver, storagePool := newMockEFSDriverForVolumeExists(t)
+	storagePool.InternalAttributes()[ExportRule] = "10.0.0.0/24,10.0.1.5"
+
+	volConfig, _, _, _, volume := getStructsForCreateNFSVolume(ctx, driver, storagePool)
+	existingRule := &api.ExportRule{
+		ID: "rule1", Status: api.ExportRuleStatusActive, AccessLevel: api.AccessReadWrite, AccessTo: "10.0.0.0/24",
+	}
+	newRule := &api.ExportRule{
+		ID: "rule2", Status: api.ExportRuleStatusApplying, AccessLevel: api.AccessReadWrite, AccessTo: "10.0.1.5",
+	}
+
+	mockAPI.EXPECT().RefreshOVHResources(ctx).Return(nil).Times(1)
+	mockAPI.EXPECT().VolumeExists(ctx, volConfig).Return(true, volume, nil).Times(1)
+	mockAPI.EXPECT().ExportRulesForVolume(ctx, volume).Return([]*api.ExportRule{existingRule}, nil).Times(1)
+	mockAPI.EXPECT().CreateExportRule(ctx, volume, &api.ExportRuleCreateRequest{AccessLevel: api.AccessReadWrite, AccessTo: "10.0.1.5"}).Return(newRule, nil).Times(1)
+	mockAPI.EXPECT().WaitForExportRuleStatus(ctx, volume, newRule, api.ExportRuleStatusActive, []string{api.ExportRuleStatusError}, driver.volumeCreateTimeout).Return(api.ExportRuleStatusActive, nil).Times(1)
+
+	result := driver.Create(ctx, volConfig, storagePool, nil)
+
+	assert.IsType(t, drivers.NewVolumeExistsError(""), result, "not VolumeExistsError")
+}
+
+func TestCreate_VolumeExists_ExportRuleInError(t *testing.T) {
+	mockAPI, driver, storagePool := newMockEFSDriverForVolumeExists(t)
+
+	volConfig, _, exportRule, _, volume := getStructsForCreateNFSVolume(ctx, driver, storagePool)
+	exportRule.ID = "rule1"
+	exportRule.Status = api.ExportRuleStatusError
+	newRule := &api.ExportRule{
+		ID: "rule2", Status: api.ExportRuleStatusApplying, AccessLevel: api.AccessReadWrite, AccessTo: "0.0.0.0/0",
+	}
+
+	mockAPI.EXPECT().RefreshOVHResources(ctx).Return(nil).Times(1)
+	mockAPI.EXPECT().VolumeExists(ctx, volConfig).Return(true, volume, nil).Times(1)
+	mockAPI.EXPECT().ExportRulesForVolume(ctx, volume).Return([]*api.ExportRule{exportRule}, nil).Times(1)
+	gomock.InOrder(
+		mockAPI.EXPECT().DeleteExportRule(ctx, volume, exportRule).Return(nil).Times(1),
+		mockAPI.EXPECT().WaitForExportRuleStatus(ctx, volume, exportRule, api.ExportRuleStatusDenied, nil, driver.volumeCreateTimeout).Return(api.ExportRuleStatusDenied, nil).Times(1),
+		mockAPI.EXPECT().CreateExportRule(ctx, volume, &api.ExportRuleCreateRequest{AccessLevel: api.AccessReadWrite, AccessTo: "0.0.0.0/0"}).Return(newRule, nil).Times(1),
+		mockAPI.EXPECT().WaitForExportRuleStatus(ctx, volume, newRule, api.ExportRuleStatusActive, []string{api.ExportRuleStatusError}, driver.volumeCreateTimeout).Return(api.ExportRuleStatusActive, nil).Times(1),
+	)
+
+	result := driver.Create(ctx, volConfig, storagePool, nil)
+
+	assert.IsType(t, drivers.NewVolumeExistsError(""), result, "not VolumeExistsError")
+}
+
+func TestCreate_VolumeExists_ExportRuleInErrorDeleteFails(t *testing.T) {
+	mockAPI, driver, storagePool := newMockEFSDriverForVolumeExists(t)
+
+	volConfig, _, exportRule, _, volume := getStructsForCreateNFSVolume(ctx, driver, storagePool)
+	exportRule.ID = "rule1"
+	exportRule.Status = api.ExportRuleStatusError
+
+	mockAPI.EXPECT().RefreshOVHResources(ctx).Return(nil).Times(1)
+	mockAPI.EXPECT().VolumeExists(ctx, volConfig).Return(true, volume, nil).Times(1)
+	mockAPI.EXPECT().ExportRulesForVolume(ctx, volume).Return([]*api.ExportRule{exportRule}, nil).Times(1)
+	mockAPI.EXPECT().DeleteExportRule(ctx, volume, exportRule).Return(errFailed).Times(1)
+	mockAPI.EXPECT().CreateExportRule(gomock.Any(), gomock.Any(), gomock.Any()).Times(0)
+
+	result := driver.Create(ctx, volConfig, storagePool, nil)
+
+	assert.Error(t, result, "create did not fail")
+	assert.False(t, drivers.IsVolumeExistsError(result), "unexpected VolumeExistsError")
+}
+
+func TestCreate_VolumeExists_ExportRulePending(t *testing.T) {
+	for _, status := range []string{
+		api.ExportRuleStatusApplying, api.ExportRuleStatusQueuedToApply, api.ExportRuleStatusDenying,
+	} {
+		t.Run(status, func(t *testing.T) {
+			mockAPI, driver, storagePool := newMockEFSDriverForVolumeExists(t)
+
+			volConfig, _, exportRule, _, volume := getStructsForCreateNFSVolume(ctx, driver, storagePool)
+			exportRule.ID = "rule1"
+			exportRule.Status = status
+
+			mockAPI.EXPECT().RefreshOVHResources(ctx).Return(nil).Times(1)
+			mockAPI.EXPECT().VolumeExists(ctx, volConfig).Return(true, volume, nil).Times(1)
+			mockAPI.EXPECT().ExportRulesForVolume(ctx, volume).Return([]*api.ExportRule{exportRule}, nil).Times(1)
+			mockAPI.EXPECT().CreateExportRule(gomock.Any(), gomock.Any(), gomock.Any()).Times(0)
+			mockAPI.EXPECT().DeleteExportRule(gomock.Any(), gomock.Any(), gomock.Any()).Times(0)
+
+			result := driver.Create(ctx, volConfig, storagePool, nil)
+
+			assert.IsType(t, errors.VolumeCreatingError(""), result, "not VolumeCreatingError")
+		})
+	}
+}
+
+func TestCreate_VolumeExists_ExportRuleRecreateFails(t *testing.T) {
+	mockAPI, driver, storagePool := newMockEFSDriverForVolumeExists(t)
+
+	volConfig, _, _, _, volume := getStructsForCreateNFSVolume(ctx, driver, storagePool)
+
+	mockAPI.EXPECT().RefreshOVHResources(ctx).Return(nil).Times(1)
+	mockAPI.EXPECT().VolumeExists(ctx, volConfig).Return(true, volume, nil).Times(1)
+	mockAPI.EXPECT().ExportRulesForVolume(ctx, volume).Return(nil, nil).Times(1)
+	mockAPI.EXPECT().CreateExportRule(ctx, volume, &api.ExportRuleCreateRequest{AccessLevel: api.AccessReadWrite, AccessTo: "0.0.0.0/0"}).Return(nil, errFailed).Times(1)
+
+	result := driver.Create(ctx, volConfig, storagePool, nil)
+
+	assert.ErrorIs(t, result, errFailed)
+}
+
+func TestCreate_VolumeExists_ConflictingROExportRule(t *testing.T) {
+	mockAPI, driver, storagePool := newMockEFSDriverForVolumeExists(t)
+
+	volConfig, _, exportRule, _, volume := getStructsForCreateNFSVolume(ctx, driver, storagePool)
+	exportRule.ID = "rule1"
+	exportRule.Status = api.ExportRuleStatusActive
+	exportRule.AccessLevel = api.AccessReadOnly
+
+	mockAPI.EXPECT().RefreshOVHResources(ctx).Return(nil).Times(1)
+	mockAPI.EXPECT().VolumeExists(ctx, volConfig).Return(true, volume, nil).Times(1)
+	mockAPI.EXPECT().ExportRulesForVolume(ctx, volume).Return([]*api.ExportRule{exportRule}, nil).Times(1)
+	mockAPI.EXPECT().CreateExportRule(gomock.Any(), gomock.Any(), gomock.Any()).Times(0)
+	mockAPI.EXPECT().DeleteExportRule(gomock.Any(), gomock.Any(), gomock.Any()).Times(0)
+
+	result := driver.Create(ctx, volConfig, storagePool, nil)
+
+	assert.Error(t, result, "create did not fail")
+	assert.False(t, drivers.IsVolumeExistsError(result), "unexpected VolumeExistsError")
+}
+
+func TestCreate_VolumeExists_ExportRulesCheckFailed(t *testing.T) {
+	mockAPI, driver, storagePool := newMockEFSDriverForVolumeExists(t)
+
+	volConfig, _, _, _, volume := getStructsForCreateNFSVolume(ctx, driver, storagePool)
+
+	mockAPI.EXPECT().RefreshOVHResources(ctx).Return(nil).Times(1)
+	mockAPI.EXPECT().VolumeExists(ctx, volConfig).Return(true, volume, nil).Times(1)
+	mockAPI.EXPECT().ExportRulesForVolume(ctx, volume).Return(nil, errFailed).Times(1)
+
+	result := driver.Create(ctx, volConfig, storagePool, nil)
+
+	assert.Error(t, result, "create did not fail")
+	assert.False(t, drivers.IsVolumeExistsError(result), "unexpected VolumeExistsError")
+}
+
+func TestCreate_VolumeExists_VolumeInError(t *testing.T) {
+	mockAPI, driver, storagePool := newMockEFSDriverForVolumeExists(t)
+
+	volConfig, _, _, _, volume := getStructsForCreateNFSVolume(ctx, driver, storagePool)
+	volume.Status = api.VolumeStatusError
+
+	mockAPI.EXPECT().RefreshOVHResources(ctx).Return(nil).Times(1)
+	mockAPI.EXPECT().VolumeExists(ctx, volConfig).Return(true, volume, nil).Times(1)
+	mockAPI.EXPECT().ExportRulesForVolume(gomock.Any(), gomock.Any()).Times(0)
+
+	result := driver.Create(ctx, volConfig, storagePool, nil)
+
+	assert.Error(t, result, "create did not fail")
+	assert.False(t, drivers.IsVolumeExistsError(result), "unexpected VolumeExistsError")
 }
 
 func TestCreate_InvalidSize(t *testing.T) {
@@ -1984,6 +2176,7 @@ func TestCreateClone_VolumeExistsCheckFailed(t *testing.T) {
 
 	mockAPI.EXPECT().RefreshOVHResources(ctx).Return(nil).Times(1)
 	mockAPI.EXPECT().Volume(ctx, sourceVolConfig).Return(sourceVol, nil).Times(1)
+	mockAPI.EXPECT().ExportRulesForVolume(ctx, sourceVol).Return(nil, nil).Times(1)
 	mockAPI.EXPECT().VolumeExistsByMountPointName(ctx, cloneVolConfig.InternalName).Return(false, nil, errFailed).Times(1)
 
 	result := driver.CreateClone(ctx, sourceVolConfig, cloneVolConfig, nil)
@@ -2007,6 +2200,7 @@ func TestCreateClone_VolumeExistsCreating(t *testing.T) {
 
 	mockAPI.EXPECT().RefreshOVHResources(ctx).Return(nil).Times(1)
 	mockAPI.EXPECT().Volume(ctx, sourceVolConfig).Return(sourceVol, nil).Times(1)
+	mockAPI.EXPECT().ExportRulesForVolume(ctx, sourceVol).Return(nil, nil).Times(1)
 	mockAPI.EXPECT().VolumeExistsByMountPointName(ctx, cloneVolConfig.InternalName).Return(true, cloneVol, nil).Times(1)
 
 	result := driver.CreateClone(ctx, sourceVolConfig, cloneVolConfig, nil)
@@ -2030,18 +2224,164 @@ func TestCreateClone_VolumeExists(t *testing.T) {
 
 	storagePool := driver.pools["efs_pool"]
 
-	sourceVolConfig, cloneVolConfig, _, sourceVol, cloneVol, _, _, _ := getStructsForCreateClone(ctx, driver, storagePool)
+	sourceVolConfig, cloneVolConfig, _, sourceVol, cloneVol, _, exportRules, _ := getStructsForCreateClone(ctx, driver, storagePool)
 	cloneVol.Status = api.VolumeStatusAvailable
+	cloneExportRule := &api.ExportRule{
+		ID: "rule1", Status: api.ExportRuleStatusActive, AccessLevel: api.AccessReadWrite, AccessTo: "10.0.0.10/32",
+	}
 
 	mockAPI.EXPECT().RefreshOVHResources(ctx).Return(nil).Times(1)
 	mockAPI.EXPECT().Volume(ctx, sourceVolConfig).Return(sourceVol, nil)
 	mockAPI.EXPECT().VolumeExistsByMountPointName(ctx, cloneVolConfig.Name).Return(true, cloneVol, nil).Times(1)
 	mockAPI.EXPECT().WaitForVolumeStatus(ctx, cloneVol, api.VolumeStatusAvailable, []string{api.VolumeStatusError}, driver.volumeCreateTimeout).Return(api.VolumeStatusAvailable, nil).Times(1)
+	mockAPI.EXPECT().ExportRulesForVolume(ctx, sourceVol).Return(exportRules, nil).Times(1)
+	mockAPI.EXPECT().ExportRulesForVolume(ctx, cloneVol).Return([]*api.ExportRule{cloneExportRule}, nil).Times(1)
+	mockAPI.EXPECT().CreateExportRule(gomock.Any(), gomock.Any(), gomock.Any()).Times(0)
 
 	result := driver.CreateClone(ctx, sourceVolConfig, cloneVolConfig, nil)
 
 	assert.Error(t, result, "expected error")
 	assert.IsType(t, drivers.NewVolumeExistsError(""), result, "not VolumeExistsError")
+}
+
+func TestCreateClone_VolumeExists_ExportRulesMissing(t *testing.T) {
+	mockAPI, driver := newMockEFSDriver(t)
+	driver.Config.BackendName = "efs"
+	driver.Config.ServiceLevel = api.PerformanceLevelPremium
+
+	driver.populateConfigurationDefaults(ctx, &driver.Config)
+	driver.initializeStoragePools(ctx)
+	driver.initializeTelemetry(ctx, BackendUUID)
+
+	storagePool := driver.pools["efs_pool"]
+
+	sourceVolConfig, cloneVolConfig, _, sourceVol, cloneVol, _, exportRules, createExportRuleRequest := getStructsForCreateClone(ctx, driver, storagePool)
+	cloneVol.Status = api.VolumeStatusAvailable
+	newRule := &api.ExportRule{
+		ID: "rule1", Status: api.ExportRuleStatusApplying, AccessLevel: api.AccessReadWrite, AccessTo: "10.0.0.10/32",
+	}
+
+	mockAPI.EXPECT().RefreshOVHResources(ctx).Return(nil).Times(1)
+	mockAPI.EXPECT().Volume(ctx, sourceVolConfig).Return(sourceVol, nil)
+	mockAPI.EXPECT().VolumeExistsByMountPointName(ctx, cloneVolConfig.Name).Return(true, cloneVol, nil).Times(1)
+	mockAPI.EXPECT().WaitForVolumeStatus(ctx, cloneVol, api.VolumeStatusAvailable, []string{api.VolumeStatusError}, driver.volumeCreateTimeout).Return(api.VolumeStatusAvailable, nil).Times(1)
+	mockAPI.EXPECT().ExportRulesForVolume(ctx, sourceVol).Return(exportRules, nil).Times(1)
+	mockAPI.EXPECT().ExportRulesForVolume(ctx, cloneVol).Return(nil, nil).Times(1)
+	mockAPI.EXPECT().CreateExportRule(ctx, cloneVol, createExportRuleRequest).Return(newRule, nil).Times(1)
+	mockAPI.EXPECT().WaitForExportRuleStatus(ctx, cloneVol, newRule, api.ExportRuleStatusActive, []string{api.ExportRuleStatusError}, driver.volumeCreateTimeout).Return(api.ExportRuleStatusActive, nil).Times(1)
+	mockAPI.EXPECT().CreateVolume(gomock.Any(), gomock.Any()).Times(0)
+
+	result := driver.CreateClone(ctx, sourceVolConfig, cloneVolConfig, nil)
+
+	assert.IsType(t, drivers.NewVolumeExistsError(""), result, "not VolumeExistsError")
+}
+
+func TestCreateClone_VolumeExists_SkipsUnusableSourceExportRules(t *testing.T) {
+	mockAPI, driver := newMockEFSDriver(t)
+	driver.Config.BackendName = "efs"
+	driver.Config.ServiceLevel = api.PerformanceLevelPremium
+
+	driver.populateConfigurationDefaults(ctx, &driver.Config)
+	driver.initializeStoragePools(ctx)
+	driver.initializeTelemetry(ctx, BackendUUID)
+
+	storagePool := driver.pools["efs_pool"]
+
+	sourceVolConfig, cloneVolConfig, _, sourceVol, cloneVol, _, _, _ := getStructsForCreateClone(ctx, driver, storagePool)
+	cloneVol.Status = api.VolumeStatusAvailable
+	sourceExportRules := []*api.ExportRule{
+		{ID: "rule1", Status: api.ExportRuleStatusActive, AccessLevel: api.AccessReadWrite, AccessTo: "10.0.0.10/32"},
+		{ID: "rule2", Status: api.ExportRuleStatusError, AccessLevel: api.AccessReadWrite, AccessTo: "10.0.0.20/32"},
+	}
+	cloneExportRule := &api.ExportRule{
+		ID: "rule3", Status: api.ExportRuleStatusActive, AccessLevel: api.AccessReadWrite, AccessTo: "10.0.0.10/32",
+	}
+
+	mockAPI.EXPECT().RefreshOVHResources(ctx).Return(nil).Times(1)
+	mockAPI.EXPECT().Volume(ctx, sourceVolConfig).Return(sourceVol, nil)
+	mockAPI.EXPECT().ExportRulesForVolume(ctx, sourceVol).Return(sourceExportRules, nil).Times(1)
+	mockAPI.EXPECT().VolumeExistsByMountPointName(ctx, cloneVolConfig.Name).Return(true, cloneVol, nil).Times(1)
+	mockAPI.EXPECT().WaitForVolumeStatus(ctx, cloneVol, api.VolumeStatusAvailable, []string{api.VolumeStatusError}, driver.volumeCreateTimeout).Return(api.VolumeStatusAvailable, nil).Times(1)
+	mockAPI.EXPECT().ExportRulesForVolume(ctx, cloneVol).Return([]*api.ExportRule{cloneExportRule}, nil).Times(1)
+	mockAPI.EXPECT().CreateExportRule(gomock.Any(), gomock.Any(), gomock.Any()).Times(0)
+
+	result := driver.CreateClone(ctx, sourceVolConfig, cloneVolConfig, nil)
+
+	assert.IsType(t, drivers.NewVolumeExistsError(""), result, "not VolumeExistsError")
+}
+
+func TestCreateClone_SkipsUnusableSourceExportRules(t *testing.T) {
+	mockAPI, driver := newMockEFSDriver(t)
+	driver.Config.BackendName = "efs"
+
+	driver.populateConfigurationDefaults(ctx, &driver.Config)
+	driver.initializeStoragePools(ctx)
+	driver.initializeTelemetry(ctx, api.BackendUUID)
+
+	storagePool := driver.pools["efs_pool"]
+
+	sourceVolConfig, cloneVolConfig, createRequest, sourceVol, cloneVol,
+		snapshot, _, createExportRuleRequest := getStructsForCreateClone(ctx, driver, storagePool)
+	cloneVolConfig.CloneSourceSnapshotInternal = "snap1"
+	sourceExportRules := []*api.ExportRule{
+		{ID: "rule1", Status: api.ExportRuleStatusActive, AccessLevel: api.AccessReadWrite, AccessTo: "10.0.0.10/32"},
+		{ID: "rule2", Status: api.ExportRuleStatusError, AccessLevel: api.AccessReadWrite, AccessTo: "10.0.0.20/32"},
+		{ID: "rule3", Status: api.ExportRuleStatusDenying, AccessLevel: api.AccessReadWrite, AccessTo: "10.0.0.30/32"},
+		{ID: "rule4", Status: api.ExportRuleStatusDenied, AccessLevel: api.AccessReadWrite, AccessTo: "10.0.0.40/32"},
+	}
+	newRule := &api.ExportRule{
+		ID: "rule5", Status: api.ExportRuleStatusApplying, AccessLevel: api.AccessReadWrite, AccessTo: "10.0.0.10/32",
+	}
+
+	mockAPI.EXPECT().RefreshOVHResources(ctx).Return(nil).Times(1)
+	mockAPI.EXPECT().Volume(ctx, sourceVolConfig).Return(sourceVol, nil).Times(1)
+	mockAPI.EXPECT().ExportRulesForVolume(ctx, sourceVol).Return(sourceExportRules, nil).Times(1)
+	mockAPI.EXPECT().VolumeExistsByMountPointName(ctx, cloneVol.CreationToken).Return(false, nil, nil).Times(1)
+	mockAPI.EXPECT().SnapshotForVolume(ctx, sourceVol, "snap1").Return(snapshot, nil).Times(1)
+	mockAPI.EXPECT().CreateVolume(ctx, createRequest).Return(cloneVol, nil).Times(1)
+	mockAPI.EXPECT().WaitForVolumeStatus(ctx, cloneVol, api.VolumeStatusAvailable, []string{api.VolumeStatusError},
+		driver.volumeCreateTimeout).Return(api.VolumeStatusAvailable, nil).Times(1)
+	mockAPI.EXPECT().CreateExportRule(ctx, cloneVol, createExportRuleRequest).Return(newRule, nil).Times(1)
+	mockAPI.EXPECT().WaitForExportRuleStatus(ctx, cloneVol, newRule, api.ExportRuleStatusActive,
+		[]string{api.ExportRuleStatusError}, driver.volumeCreateTimeout).Return(api.ExportRuleStatusActive, nil).Times(1)
+
+	result := driver.CreateClone(ctx, sourceVolConfig, cloneVolConfig, nil)
+
+	assert.NoError(t, result, "clone failed")
+	assert.Equal(t, cloneVol.ID, cloneVolConfig.InternalID, "internal ID not set on volConfig")
+}
+
+func TestCreateClone_NoUsableSourceExportRules(t *testing.T) {
+	mockAPI, driver := newMockEFSDriver(t)
+	driver.Config.BackendName = "efs"
+
+	driver.populateConfigurationDefaults(ctx, &driver.Config)
+	driver.initializeStoragePools(ctx)
+	driver.initializeTelemetry(ctx, api.BackendUUID)
+
+	storagePool := driver.pools["efs_pool"]
+
+	sourceVolConfig, cloneVolConfig, createRequest, sourceVol, cloneVol,
+		snapshot, _, _ := getStructsForCreateClone(ctx, driver, storagePool)
+	cloneVolConfig.CloneSourceSnapshotInternal = "snap1"
+	sourceExportRules := []*api.ExportRule{
+		{ID: "rule1", Status: api.ExportRuleStatusError, AccessLevel: api.AccessReadWrite, AccessTo: "10.0.0.10/32"},
+	}
+
+	mockAPI.EXPECT().RefreshOVHResources(ctx).Return(nil).Times(1)
+	mockAPI.EXPECT().Volume(ctx, sourceVolConfig).Return(sourceVol, nil).Times(1)
+	mockAPI.EXPECT().ExportRulesForVolume(ctx, sourceVol).Return(sourceExportRules, nil).Times(1)
+	mockAPI.EXPECT().VolumeExistsByMountPointName(ctx, cloneVol.CreationToken).Return(false, nil, nil).Times(1)
+	mockAPI.EXPECT().SnapshotForVolume(ctx, sourceVol, "snap1").Return(snapshot, nil).Times(1)
+	mockAPI.EXPECT().CreateVolume(ctx, createRequest).Return(cloneVol, nil).Times(1)
+	mockAPI.EXPECT().WaitForVolumeStatus(ctx, cloneVol, api.VolumeStatusAvailable, []string{api.VolumeStatusError},
+		driver.volumeCreateTimeout).Return(api.VolumeStatusAvailable, nil).Times(1)
+	mockAPI.EXPECT().CreateExportRule(gomock.Any(), gomock.Any(), gomock.Any()).Times(0)
+
+	result := driver.CreateClone(ctx, sourceVolConfig, cloneVolConfig, nil)
+
+	assert.NoError(t, result, "clone failed")
+	assert.Equal(t, cloneVol.ID, cloneVolConfig.InternalID, "internal ID not set on volConfig")
 }
 
 func TestCreateClone_SnapshotNotFound(t *testing.T) {
@@ -2060,6 +2400,7 @@ func TestCreateClone_SnapshotNotFound(t *testing.T) {
 
 	mockAPI.EXPECT().RefreshOVHResources(ctx).Return(nil).Times(1)
 	mockAPI.EXPECT().Volume(ctx, sourceVolConfig).Return(sourceVol, nil).Times(1)
+	mockAPI.EXPECT().ExportRulesForVolume(ctx, sourceVol).Return(nil, nil).Times(1)
 	mockAPI.EXPECT().VolumeExistsByMountPointName(ctx, cloneVol.CreationToken).Return(false, nil, nil).Times(1)
 	mockAPI.EXPECT().SnapshotForVolume(ctx, sourceVol, snapshot.ID).Return(nil, errFailed).Times(1)
 
@@ -2085,6 +2426,7 @@ func TestCreateClone_SnapshotNotAvailable(t *testing.T) {
 
 	mockAPI.EXPECT().RefreshOVHResources(ctx).Return(nil).Times(1)
 	mockAPI.EXPECT().Volume(ctx, sourceVolConfig).Return(sourceVol, nil).Times(1)
+	mockAPI.EXPECT().ExportRulesForVolume(ctx, sourceVol).Return(nil, nil).Times(1)
 	mockAPI.EXPECT().VolumeExistsByMountPointName(ctx, cloneVol.CreationToken).Return(false, nil, nil).Times(1)
 	mockAPI.EXPECT().SnapshotForVolume(ctx, sourceVol, snapshot.ID).Return(snapshot, nil).Times(1)
 
@@ -2108,6 +2450,7 @@ func TestCreateClone_SnapshotCreateFailed(t *testing.T) {
 
 	mockAPI.EXPECT().RefreshOVHResources(ctx).Return(nil).Times(1)
 	mockAPI.EXPECT().Volume(ctx, sourceVolConfig).Return(sourceVol, nil).Times(1)
+	mockAPI.EXPECT().ExportRulesForVolume(ctx, sourceVol).Return(nil, nil).Times(1)
 	mockAPI.EXPECT().VolumeExistsByMountPointName(ctx, cloneVol.CreationToken).Return(false, nil, nil).Times(1)
 	mockAPI.EXPECT().CreateSnapshot(ctx, sourceVol, gomock.Any()).Return(nil, errFailed).Times(1)
 
@@ -2133,6 +2476,7 @@ func TestCreateClone_SnapshotWaitFailed(t *testing.T) {
 
 	mockAPI.EXPECT().RefreshOVHResources(ctx).Return(nil).Times(1)
 	mockAPI.EXPECT().Volume(ctx, sourceVolConfig).Return(sourceVolume, nil).Times(1)
+	mockAPI.EXPECT().ExportRulesForVolume(ctx, sourceVolume).Return(nil, nil).Times(1)
 	mockAPI.EXPECT().VolumeExistsByMountPointName(ctx, cloneVolume.CreationToken).Return(false, nil, nil).Times(1)
 	mockAPI.EXPECT().CreateSnapshot(ctx, sourceVolume, gomock.Any()).Return(snapshot, nil).Times(1)
 	mockAPI.EXPECT().WaitForSnapshotStatus(ctx, sourceVolume, snapshot, api.SnapshotStatusAvailable, []string{api.SnapshotStatusError}, api.SnapshotTimeout).Return(errFailed).Times(1)
