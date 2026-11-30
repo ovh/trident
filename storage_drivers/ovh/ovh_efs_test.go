@@ -1638,6 +1638,7 @@ func TestCreate_BelowMinimumSize(t *testing.T) {
 	mockAPI, driver := newMockEFSDriver(t)
 	driver.Config.BackendName = "efs"
 	driver.Config.ServiceLevel = api.PerformanceLevelPremium
+	driver.Config.NASType = "nfs"
 
 	driver.populateConfigurationDefaults(ctx, &driver.Config)
 	driver.initializeStoragePools(ctx)
@@ -1645,16 +1646,26 @@ func TestCreate_BelowMinimumSize(t *testing.T) {
 
 	storagePool := driver.pools["efs_pool"]
 
-	volConfig, _, _, _, _ := getStructsForCreateNFSVolume(ctx, driver, storagePool)
+	volConfig, capacityPool, _, createRequest, volume := getStructsForCreateNFSVolume(ctx, driver, storagePool)
 	volConfig.Size = "100"
 
 	mockAPI.EXPECT().RefreshOVHResources(ctx).Return(nil).Times(1)
 	mockAPI.EXPECT().VolumeExists(ctx, volConfig).Return(false, nil, nil).Times(1)
+	mockAPI.EXPECT().CapacityPoolsForStoragePool(ctx, storagePool,
+		api.PerformanceLevelPremium).Return([]*api.CapacityPool{capacityPool}).Times(1)
+	mockAPI.EXPECT().CreateVolume(ctx, createRequest).Return(volume, nil).Times(1)
+	mockAPI.EXPECT().WaitForVolumeStatus(ctx, volume, api.VolumeStatusAvailable,
+		[]string{api.VolumeStatusError}, driver.volumeCreateTimeout).Return(api.VolumeStatusAvailable, nil).Times(1)
+	// Default driver ACL is 0.0.0.0/0
+	mockAPI.EXPECT().CreateExportRule(ctx, volume, &api.ExportRuleCreateRequest{AccessLevel: api.AccessReadWrite, AccessTo: "0.0.0.0/0"}).Return(nil, nil).Times(1)
+	mockAPI.EXPECT().WaitForExportRuleStatus(ctx, volume, nil, api.ExportRuleStatusActive, []string{api.ExportRuleStatusError}, driver.volumeCreateTimeout).Return(api.ExportRuleStatusActive, nil).Times(1)
 
 	result := driver.Create(ctx, volConfig, storagePool, nil)
 
-	assert.Error(t, result, "create did not fail")
-	assert.Equal(t, "", volConfig.InternalID, "internal ID set on volConfig")
+	assert.NoError(t, result, "create failed")
+	assert.Equal(t, MinimumEFSVolumeSizeBytes, uint64(createRequest.SizeInGigabytes)*capacity.OneGiB, "request size mismatch")
+	assert.Equal(t, strconv.FormatUint(MinimumEFSVolumeSizeBytes, 10), volConfig.Size, "config size mismatch")
+	assert.Equal(t, volume.ID, volConfig.InternalID, "internal ID not set on volConfig")
 }
 
 func TestCreate_AboveMaximumSize(t *testing.T) {
