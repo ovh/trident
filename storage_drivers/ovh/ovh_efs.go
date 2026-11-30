@@ -33,8 +33,7 @@ import (
 )
 
 const (
-	MinimumVolumeSizeBytes       = uint64(1073741824)  // 1 GiB
-	MinimumEFSVolumeSizeBytes    = uint64(53687091200) // 50 GiB
+	MinimumEFSVolumeSizeBytes    = capacity.OneGiB * 50 // 50 GiB
 	MaximumVolumesPerStoragePool = 50
 
 	defaultNFSMountOptions = "rw,hard,rsize=65536,wsize=65536,nfsvers=3,tcp"
@@ -670,10 +669,8 @@ func (d *NASStorageDriver) Create(ctx context.Context, volConfig *storage.Volume
 		defaultSize, _ := capacity.ToBytes(pool.InternalAttributes()[Size])
 		sizeBytes, _ = strconv.ParseUint(defaultSize, 10, 64)
 	}
-	if err := drivers.CheckMinVolumeSize(sizeBytes, MinimumVolumeSizeBytes); err != nil {
-		return err
-	}
 
+	// Enforce minimum volume size
 	if sizeBytes < MinimumEFSVolumeSizeBytes {
 		Logc(ctx).WithFields(LogFields{
 			"sizeBytes": sizeBytes,
