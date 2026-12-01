@@ -341,7 +341,6 @@ func (c Client) VolumeByMountPointName(ctx context.Context, mountPointName strin
 	defer apiCancel()
 
 	var volumes []*Volume
-	var err error
 	for _, cPool := range *c.CapacityPools() {
 		var matchingVolumes []*EFSVolume
 
@@ -349,11 +348,12 @@ func (c Client) VolumeByMountPointName(ctx context.Context, mountPointName strin
 		// the same mount point name twice.
 		resourcePath := fmt.Sprintf("/share?detail=true&mountPointName=%s", url.QueryEscape(mountPointName))
 
-		err = c.sdkClient.httpClient.CallAPIWithContext(apiCtx, http.MethodGet, c.makeURL(cPool.ID, resourcePath), nil, &matchingVolumes, true)
+		err := c.sdkClient.httpClient.CallAPIWithContext(apiCtx, http.MethodGet, c.makeURL(cPool.ID, resourcePath), nil, &matchingVolumes, true)
 		if err != nil {
-			Logc(ctx).WithFields(logFields).WithError(err).
+			// The volume may be in this capacity pool, so it can't be reported as not found
+			Logc(ctx).WithFields(logFields).WithField("capacityPool", cPool.ID).WithError(err).
 				Error("Error fetching volume.")
-			continue
+			return nil, fmt.Errorf("could not fetch volume %s from capacity pool %s; %v", mountPointName, cPool.ID, err)
 		}
 
 		if len(matchingVolumes) > 0 {

@@ -18,6 +18,7 @@ import (
 	"github.com/stretchr/testify/assert"
 
 	. "github.com/netapp/trident/logging"
+	tridenterrors "github.com/netapp/trident/utils/errors"
 )
 
 const (
@@ -339,7 +340,7 @@ func mockVolumeByCreationTokenEmptyVolumesResponse() {
 	vols := []*Volume{}
 	resp, _ := json.Marshal(vols)
 	httpmock.RegisterResponder(http.MethodGet,
-		fmt.Sprintf("https://eu.api.ovh.com/1.0/storage/netapp/%s/share?mountPointName=%s", MockServiceID,
+		fmt.Sprintf("https://eu.api.ovh.com/1.0/storage/netapp/%s/share?detail=true&mountPointName=%s", MockServiceID,
 			"pvc-8e3a6d6b-018e-4243-92b7-292bd903c639"),
 		httpmock.NewBytesResponder(http.StatusOK, resp))
 }
@@ -369,7 +370,7 @@ func mockVolumeByCreationTokenMultipleVolumesResponse() {
 	}
 	resp, _ := json.Marshal(vols)
 	httpmock.RegisterResponder(http.MethodGet,
-		fmt.Sprintf("https://eu.api.ovh.com/1.0/storage/netapp/%s/share?mountPointName=%s", MockServiceID,
+		fmt.Sprintf("https://eu.api.ovh.com/1.0/storage/netapp/%s/share?detail=true&mountPointName=%s", MockServiceID,
 			"pvc-8e3a6d6b-018e-4243-92b7-292bd903c639"),
 		httpmock.NewBytesResponder(http.StatusOK, resp))
 }
@@ -437,8 +438,7 @@ func TestClient_VolumeExistsByMountPointName(t *testing.T) {
 		{
 			mockFunction:    mockVolumeByCreationTokenMultipleVolumesResponse,
 			mountPointName:  "pvc-8e3a6d6b-018e-4243-92b7-292bd903c639",
-			isErrorExpected: false,
-			checkForVolume:  false,
+			isErrorExpected: true,
 		},
 		{
 			mockFunction:    mockVolumeByCreationTokenEmptyVolumesResponse,
@@ -448,7 +448,7 @@ func TestClient_VolumeExistsByMountPointName(t *testing.T) {
 		{
 			mockFunction:    mockUnAuthorizedResponseError,
 			mountPointName:  "pvc-8e3a6d6b-018e-4243-92b7-292bd903c639",
-			isErrorExpected: false,
+			isErrorExpected: true,
 		},
 	}
 
@@ -471,6 +471,105 @@ func TestClient_VolumeExistsByMountPointName(t *testing.T) {
 			}
 
 			httpmock.DeactivateAndReset()
+		})
+	}
+}
+
+func TestClient_VolumeByMountPointName_PoolError(t *testing.T) {
+	const (
+		secondServiceID = "3f5b7155-e54a-4975-a391-795bf3f4258b"
+		mountPointName  = "pvc-8e3a6d6b-018e-4243-92b7-292bd903c639"
+	)
+
+	volumeResponse, _ := json.Marshal([]*EFSVolume{
+		{
+			CreatedAt:       time.Now(),
+			ID:              MockVolumeID,
+			Protocol:        ProtocolTypeNFS,
+			Name:            "newVolume",
+			SizeInGigabytes: 100,
+			Status:          VolumeStatusAvailable,
+		},
+	})
+	emptyResponder := httpmock.NewStringResponder(http.StatusOK, "[]")
+	volumeResponder := httpmock.NewBytesResponder(http.StatusOK, volumeResponse)
+	internalErrorResponder := httpmock.NewStringResponder(http.StatusInternalServerError,
+		`{"class":"Server::InternalServerError","message":"Internal server error"}`)
+	notFoundResponder := httpmock.NewStringResponder(http.StatusNotFound,
+		`{"class":"Client::NotFound","message":"The requested object does not exist"}`)
+
+	tests := []struct {
+		description          string
+		firstPoolResponder   httpmock.Responder
+		secondPoolResponder  httpmock.Responder
+		isNotFoundExpected   bool
+		isOtherErrorExpected bool
+	}{
+		{
+			description:          "first pool fails, second pool has no volume",
+			firstPoolResponder:   internalErrorResponder,
+			secondPoolResponder:  emptyResponder,
+			isOtherErrorExpected: true,
+		},
+		{
+			description:          "first pool fails, second pool has the volume",
+			firstPoolResponder:   internalErrorResponder,
+			secondPoolResponder:  volumeResponder,
+			isOtherErrorExpected: true,
+		},
+		{
+			description:          "first pool not found, second pool has no volume",
+			firstPoolResponder:   notFoundResponder,
+			secondPoolResponder:  emptyResponder,
+			isOtherErrorExpected: true,
+		},
+		{
+			description:         "no pool has the volume",
+			firstPoolResponder:  emptyResponder,
+			secondPoolResponder: emptyResponder,
+			isNotFoundExpected:  true,
+		},
+	}
+
+	for _, entry := range tests {
+		t.Run(entry.description, func(t *testing.T) {
+			httpmock.Activate()
+			defer httpmock.DeactivateAndReset()
+
+			d := getOVHClient()
+			cPoolMap := map[string]*CapacityPool{
+				MockServiceID: {
+					ID: MockServiceID, Name: MockServiceID, Region: "eu-west-rbx", ServiceLevel: "premium",
+					Status: "available",
+				},
+				secondServiceID: {
+					ID: secondServiceID, Name: secondServiceID, Region: "eu-west-rbx", ServiceLevel: "premium",
+					Status: "available",
+				},
+			}
+			d.sdkClient.resources.newDiscoveryUpdater()(time.Time{}, cPoolMap)
+
+			mockGetOAuth2TokenResponse()
+			httpmock.RegisterResponder(http.MethodGet,
+				fmt.Sprintf("%s/%s/share?detail=true&mountPointName=%s", MockAPIURL, MockServiceID, mountPointName),
+				entry.firstPoolResponder)
+			httpmock.RegisterResponder(http.MethodGet,
+				fmt.Sprintf("%s/%s/share?detail=true&mountPointName=%s", MockAPIURL, secondServiceID, mountPointName),
+				entry.secondPoolResponder)
+
+			volume, err := d.VolumeByMountPointName(ctx, mountPointName)
+			assert.Error(t, err, "an error is expected")
+			assert.Nil(t, volume, "no volume should be returned")
+			assert.Equal(t, entry.isNotFoundExpected, tridenterrors.IsNotFoundError(err), "unexpected not found error")
+
+			exists, volume, err := d.VolumeExistsByMountPointName(ctx, mountPointName)
+			assert.False(t, exists, "volume should not exist")
+			assert.Nil(t, volume, "no volume should be returned")
+			if entry.isOtherErrorExpected {
+				assert.Error(t, err, "an error is expected")
+			} else {
+				assert.NoError(t, err, "no error is expected")
+			}
 		})
 	}
 }
